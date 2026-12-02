@@ -1,4 +1,6 @@
 
+import asyncio
+import json
 import os
 import logging
 import sqlite3
@@ -12,6 +14,7 @@ from dotenv import load_dotenv
 
 from telegram import Update, ReplyKeyboardMarkup, ReplyKeyboardRemove
 from telegram.constants import ChatAction
+from telegram.error import BadRequest, RetryAfter
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -33,6 +36,8 @@ MODEL_NAME = os.getenv("MODEL_NAME", "local-model")
 
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "8"))
 MAX_REPLY_TOKENS = int(os.getenv("MAX_REPLY_TOKENS", "160"))
+MAX_TELEGRAM_TEXT_LENGTH = 4096
+MIN_TELEGRAM_EDIT_INTERVAL = 1.0
 DB_FILE = Path(__file__).resolve().parent / "data" / "secretary.sqlite3"
 
 SYSTEM_PROMPT = """
@@ -627,23 +632,300 @@ async def resetprofile(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 
-def ask_model(messages):
+class ReasoningStreamFilter:
+    """Filter internal reasoning blocks without exposing partial blocks."""
+
+    _TAG_RE = re.compile(
+        r"</?(?:think|analysis|reasoning)\b[^>]*>",
+        re.IGNORECASE,
+    )
+    _TAG_PREFIXES = tuple(
+        prefix
+        for name in ("think", "analysis", "reasoning")
+        for prefix in (f"<{name}", f"</{name}")
+    )
+
+    def __init__(self):
+        self.buffer = ""
+        self.hidden_depth = 0
+        self.code_marker = None
+
+    @classmethod
+    def _could_be_tag_prefix(cls, text):
+        lowered = text.lower()
+        if any(prefix.startswith(lowered) for prefix in cls._TAG_PREFIXES):
+            return True
+        return bool(
+            re.match(r"</?(?:think|analysis|reasoning)\b", text, re.IGNORECASE)
+            and ">" not in text
+        )
+
+    def feed(self, text):
+        self.buffer += text
+        return self._drain(final=False)
+
+    def finish(self):
+        return self._drain(final=True)
+
+    def _drain(self, final):
+        visible = []
+
+        while self.buffer:
+            if self.code_marker:
+                close_at = self.buffer.find(self.code_marker)
+                if close_at >= 0:
+                    end = close_at + len(self.code_marker)
+                    visible.append(self.buffer[:end])
+                    self.buffer = self.buffer[end:]
+                    self.code_marker = None
+                    continue
+
+                keep = len(self.code_marker) - 1
+                safe_length = max(0, len(self.buffer) - keep)
+                if final:
+                    safe_length = len(self.buffer)
+                if safe_length:
+                    visible.append(self.buffer[:safe_length])
+                    self.buffer = self.buffer[safe_length:]
+                break
+
+            if self.hidden_depth:
+                tag_at = self.buffer.find("<")
+                if tag_at < 0:
+                    self.buffer = ""
+                    break
+                self.buffer = self.buffer[tag_at:]
+                match = self._TAG_RE.match(self.buffer)
+                if match:
+                    tag = match.group(0)
+                    if tag.startswith("</"):
+                        self.hidden_depth = max(0, self.hidden_depth - 1)
+                    else:
+                        self.hidden_depth += 1
+                    self.buffer = self.buffer[match.end():]
+                    continue
+                if self._could_be_tag_prefix(self.buffer) and not final:
+                    break
+                self.buffer = self.buffer[1:]
+                continue
+
+            special_positions = [
+                position
+                for position in (self.buffer.find("`"), self.buffer.find("<"))
+                if position >= 0
+            ]
+            if not special_positions:
+                visible.append(self.buffer)
+                self.buffer = ""
+                break
+
+            special_at = min(special_positions)
+            if special_at:
+                visible.append(self.buffer[:special_at])
+                self.buffer = self.buffer[special_at:]
+
+            if self.buffer.startswith("`"):
+                run_length = len(self.buffer) - len(self.buffer.lstrip("`"))
+                if run_length < 3 and run_length == len(self.buffer) and not final:
+                    break
+                delimiter = "```" if run_length >= 3 else "`"
+                visible.append(delimiter)
+                self.buffer = self.buffer[len(delimiter):]
+                self.code_marker = delimiter
+                continue
+
+            match = self._TAG_RE.match(self.buffer)
+            if match:
+                tag = match.group(0)
+                if not tag.startswith("</"):
+                    self.hidden_depth = 1
+                self.buffer = self.buffer[match.end():]
+                continue
+
+            if self._could_be_tag_prefix(self.buffer) and not final:
+                break
+            visible.append("<")
+            self.buffer = self.buffer[1:]
+
+        return "".join(visible)
+
+
+def ask_model(messages, on_chunk=None):
     payload = {
         "model": MODEL_NAME,
         "messages": messages,
         "max_tokens": MAX_REPLY_TOKENS,
         "temperature": 0.7,
+        "stream": True,
     }
 
-    response = requests.post(
+    response_parts = []
+    reasoning_filter = ReasoningStreamFilter()
+
+    def accept_text(text):
+        if not text:
+            return
+        response_parts.append(text)
+        if on_chunk:
+            on_chunk(text)
+
+    with requests.post(
         MODEL_URL,
         json=payload,
         timeout=180,
-    )
-    response.raise_for_status()
+        stream=True,
+    ) as response:
+        response.raise_for_status()
 
-    data = response.json()
-    return data["choices"][0]["message"]["content"].strip()
+        for raw_line in response.iter_lines(chunk_size=1):
+            if not raw_line:
+                continue
+            if isinstance(raw_line, bytes):
+                line = raw_line.decode("utf-8", errors="replace")
+            else:
+                line = raw_line
+            if not line.startswith("data:"):
+                continue
+
+            event_data = line[5:].strip()
+            if event_data == "[DONE]":
+                break
+            try:
+                data = json.loads(event_data)
+            except json.JSONDecodeError:
+                continue
+
+            choices = data.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            content = delta.get("content")
+            if isinstance(content, str):
+                accept_text(reasoning_filter.feed(content))
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        accept_text(reasoning_filter.feed(part.get("text", "")))
+
+    accept_text(reasoning_filter.finish())
+    return "".join(response_parts).strip()
+
+
+async def keep_typing(chat):
+    while True:
+        try:
+            await chat.send_action(ChatAction.TYPING)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug(
+                "Не удалось обновить индикатор печати (тип: %s).",
+                type(error).__name__,
+            )
+        await asyncio.sleep(4)
+
+
+def fit_telegram_text(text):
+    text = (text or "").strip() or "…"
+    if len(text.encode("utf-16-le")) // 2 > MAX_TELEGRAM_TEXT_LENGTH:
+        prefix = []
+        text_units = 0
+        for char in text:
+            char_units = 2 if ord(char) > 0xFFFF else 1
+            if text_units + char_units > MAX_TELEGRAM_TEXT_LENGTH - 1:
+                break
+            prefix.append(char)
+            text_units += char_units
+        return "".join(prefix).rstrip() + "…"
+    return text
+
+
+async def edit_stream_message(context, message, text, message_state):
+    text = fit_telegram_text(text)
+    if text == message_state["text"]:
+        return
+
+    loop = asyncio.get_running_loop()
+    wait_time = MIN_TELEGRAM_EDIT_INTERVAL - (
+        loop.time() - message_state["last_edit"]
+    )
+    if wait_time > 0:
+        await asyncio.sleep(wait_time)
+
+    for attempt in range(3):
+        try:
+            await context.bot.edit_message_text(
+                text=text,
+                chat_id=message.chat_id,
+                message_id=message.message_id,
+            )
+            break
+        except RetryAfter as error:
+            if attempt == 2:
+                raise
+            retry_after = error.retry_after
+            if hasattr(retry_after, "total_seconds"):
+                retry_after = retry_after.total_seconds()
+            await asyncio.sleep(max(float(retry_after), 0.1) + 0.1)
+        except BadRequest as error:
+            if "message is not modified" not in str(error).lower():
+                raise
+            break
+
+    message_state["text"] = text
+    message_state["last_edit"] = loop.time()
+
+
+async def stream_model_response(messages, context, message, message_state):
+    loop = asyncio.get_running_loop()
+    chunks = asyncio.Queue()
+    displayed_text = ""
+    typing_status_shown = False
+
+    def receive_chunk(chunk):
+        loop.call_soon_threadsafe(chunks.put_nowait, chunk)
+
+    async def run_model():
+        try:
+            model_executor = context.application.bot_data["model_executor"]
+            return await model_executor(messages, receive_chunk)
+        finally:
+            receive_chunk(None)
+
+    model_task = context.application.create_task(run_model())
+    while True:
+        try:
+            chunk = await asyncio.wait_for(chunks.get(), timeout=0.25)
+        except asyncio.TimeoutError:
+            chunk = ""
+        if chunk is not None:
+            displayed_text += chunk
+            if chunk.strip() and not typing_status_shown:
+                await edit_stream_message(
+                    context,
+                    message,
+                    "✍️ Печатает…",
+                    message_state,
+                )
+                typing_status_shown = True
+
+        now = loop.time()
+        if (
+            typing_status_shown
+            and displayed_text.strip()
+            and fit_telegram_text(displayed_text) != message_state["text"]
+            and now - message_state["last_edit"] >= MIN_TELEGRAM_EDIT_INTERVAL
+        ):
+            await edit_stream_message(
+                context,
+                message,
+                displayed_text,
+                message_state,
+            )
+        if chunk is None:
+            break
+
+    return await model_task
 
 
 async def handle_message(
@@ -653,19 +935,23 @@ async def handle_message(
     user_id = update.effective_user.id
     user_text = update.message.text
 
-    profile = get_profile(user_id)
-    history = get_history(user_id)
-
-    messages = build_messages(
-        history, user_text, system_prompt=build_profile_prompt(profile)
-    )
-
-    await update.message.chat.send_action(ChatAction.TYPING)
+    stream_message = await update.message.reply_text("🤔 Думает…")
+    loop = asyncio.get_running_loop()
+    message_state = {
+        "text": "🤔 Думает…",
+        "last_edit": loop.time(),
+    }
+    typing_task = asyncio.create_task(keep_typing(update.message.chat))
 
     try:
-        # Модель работает на отдельном компьютере
-        answer = await context.application.create_task(
-            context.application.bot_data["model_executor"](messages)
+        profile = get_profile(user_id)
+        history = get_history(user_id)
+        messages = build_messages(
+            history, user_text, system_prompt=build_profile_prompt(profile)
+        )
+
+        answer = await stream_model_response(
+            messages, context, stream_message, message_state
         )
         answer = strip_internal_reasoning(answer)
 
@@ -686,8 +972,14 @@ async def handle_message(
                 user_text,
                 system_prompt=retry_prompt,
             )
-            answer = await context.application.create_task(
-                context.application.bot_data["model_executor"](retry_messages)
+            await edit_stream_message(
+                context,
+                stream_message,
+                "🤔 Думает…",
+                message_state,
+            )
+            answer = await stream_model_response(
+                retry_messages, context, stream_message, message_state
             )
             answer = strip_internal_reasoning(answer)
 
@@ -700,18 +992,24 @@ async def handle_message(
         # В историю попадает только итоговый ответ, а не неудачная генерация.
         add_history_pair(user_id, user_text, answer)
 
-        await update.message.reply_text(answer)
+        await edit_stream_message(context, stream_message, answer, message_state)
 
     except requests.exceptions.Timeout:
-        await update.message.reply_text(
-            "⏳ Qwen слишком долго отвечает. Попробуй ещё раз."
+        await edit_stream_message(
+            context,
+            stream_message,
+            "⏳ Qwen слишком долго отвечает. Попробуй ещё раз.",
+            message_state,
         )
 
     except requests.exceptions.RequestException as error:
         logger.error("Ошибка соединения с сервером модели (тип: %s).", type(error).__name__)
-        await update.message.reply_text(
+        await edit_stream_message(
+            context,
+            stream_message,
             "⚠️ Не удалось подключиться к серверу Qwen. "
-            "Проверь, доступен ли компьютер с Qwen и запущен ли сервер модели."
+            "Проверь, доступен ли компьютер с Qwen и запущен ли сервер модели.",
+            message_state,
         )
 
     except Exception as error:
@@ -719,17 +1017,25 @@ async def handle_message(
             "Неизвестная ошибка обработки сообщения (тип: %s).",
             type(error).__name__,
         )
-        await update.message.reply_text(
-            "Произошла ошибка при обработке сообщения."
+        await edit_stream_message(
+            context,
+            stream_message,
+            "Произошла ошибка при обработке сообщения.",
+            message_state,
         )
+
+    finally:
+        typing_task.cancel()
+        await asyncio.gather(typing_task, return_exceptions=True)
 
 
 async def post_init(application: Application):
     # requests выполняется в отдельном потоке,
     # чтобы не блокировать Telegram-бота.
-    import asyncio
     application.bot_data["model_executor"] = (
-        lambda messages: asyncio.to_thread(ask_model, messages)
+        lambda messages, on_chunk=None: asyncio.to_thread(
+            ask_model, messages, on_chunk
+        )
     )
 
 
